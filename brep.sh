@@ -1,660 +1,317 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
 
-BREP_DIR="${BREP_DIR:-/usr/src/brep}"
+readonly BREP_DIR="${BREP_DIR:-/usr/src/brep}"
 PREFIX="${PREFIX:-/usr/local}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
 
+readonly GITHUB_API="https://api.github.com/search/repositories"
+readonly SF_URL="https://sourceforge.net/projects"
+
 QUIET=0
-WORKDIR=""
+ACTION=
+NAME=
+URL=
+WORKDIR=
 
 die() {
-    echo "brep: error: $*" >&2
+    echo "brep: $*" >&2
     exit 1
 }
 
-log() {
-    echo "brep: $*"
+usage() {
+    echo "brep [--add URL] [--name NAME] [-s|-si|-i|-iq NAME]"
+    echo "     [--update NAME] [--remove NAME] [--list]"
+    echo "     [--prefix PATH] [--jobs N] [--mkdir]"
+}
+
+valid() {
+    [[ $1 =~ ^[a-zA-Z0-9._+-]+$ && $1 != . && $1 != .. ]]
 }
 
 cleanup() {
-    [[ -z "$WORKDIR" ]] || rm -rf -- "$WORKDIR"
+    [[ -z $WORKDIR ]] || rm -rf "$WORKDIR"
 }
 
 trap cleanup EXIT
 
-valid() {
-    [[ "$1" =~ ^[a-zA-Z0-9._+-]+$ &&
-       "$1" != "." && "$1" != ".." ]]
+tmp() {
+    WORKDIR=$(mktemp -d)
 }
 
-usage() {
-    cat <<'EOF'
-Usage:
-  brep --add URL [--name NAME] [--mkdir]
-  brep --search PACKAGE
-  brep -s PACKAGE
-  brep -si PACKAGE
-  brep -i PACKAGE
-  brep -iq PACKAGE
-  brep --update PACKAGE
-  brep --remove PACKAGE
-  brep --list
-
-Options:
-  --add URL       Add source repository
-  --name NAME     Set repository name
-  --search NAME   Search upstream providers
-  -s NAME         Search upstream providers
-  -si NAME        Search and interactively install
-  -i NAME         Build and install source
-  -iq NAME        Quiet build and install
-  --update NAME   Update Git source
-  --remove NAME   Uninstall and remove source
-  --list          List available local packages
-  --prefix PATH   Installation prefix
-  --jobs NUMBER   Parallel compilation jobs
-  --mkdir         Create BREP directory
-  -h, --help      Show this help column
-EOF
+fetch() {
+    wget -q --show-progress "$1" -O "$2"
 }
 
-name_from_url() {
-    local n=${1%%[\?#]*}
-
-    n=${n##*/}
-    n=${n%.git}
-    n=${n%.tar.gz}
-    n=${n%.tgz}
-    n=${n%.tar.xz}
-    n=${n%.tar.bz2}
-    n=${n%.tar}
-    n=${n%.zip}
-
-    echo "$n"
+clone() {
+    git clone "$1" "$2"
 }
 
-buildable() {
-    [[ -f $1/INSTALL ||
-       -f $1/configure ||
-       -f $1/CMakeLists.txt ||
-       -f $1/meson.build ||
-       -f $1/Makefile ||
-       -f $1/makefile ]]
-}
-
-run() {
-    if ((QUIET)); then
-        "$@" >>"$LOG" 2>&1 ||
-            {
-                cat "$LOG" >&2
-                die "Command failed: $*"
-            }
-    else
-        "$@" || die "Command failed: $*"
-    fi
-}
-
-prepare_workdir() {
-    WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/brep.XXXXXX")
-}
-
-extract_archive() {
+unpack() {
     local archive=$1 dest=$2
 
     mkdir -p "$dest"
 
-    if unzip -tq "$archive" >/dev/null 2>&1; then
-        command -v unzip >/dev/null ||
-            die "unzip is required."
-        unzip -q "$archive" -d "$dest"
+    case "$archive" in
+        *.zip)
+            unzip -qo "$archive" -d "$dest"
+            ;;
+        *)
+            tar xf "$archive" -C "$dest"
+            ;;
+    esac
 
-    elif tar -tf "$archive" >/dev/null 2>&1; then
-        tar -xf "$archive" -C "$dest"
+    local -a files=("$dest"/* "$dest"/.[!.]*)
 
-    else
-        die "Downloaded file is not a supported source archive."
-    fi
-
-    shopt -s dotglob nullglob
-    local -a entries=("$dest"/*)
-    shopt -u dotglob nullglob
-
-    if (( ${#entries[@]} == 1 )) &&
-       [[ -d ${entries[0]} ]]; then
-        mv "${entries[0]}" "$WORKDIR/repo"
+    if [[ ${#files[@]} == 1 && -d ${files[0]} ]]; then
+        mv "${files[0]}" "$WORKDIR/repo"
     else
         mv "$dest" "$WORKDIR/repo"
     fi
 }
 
-fetch_url() {
-    local url=$1 destination=$2
-
-    command -v wget >/dev/null ||
-        die "wget is required."
-
-    wget -q --show-progress \
-        --content-disposition \
-        "$url" -O "$destination" ||
-        die "Source download failed."
-}
-
-fetch_git() {
-    local url=$1 destination=$2
-
-    command -v git >/dev/null ||
-        die "Git is required."
-
-    git clone "$url" "$destination" ||
-        die "Git clone failed."
-}
-
 add() {
-    local url=$1
-    local name=${2:-$(name_from_url "$1")}
-    local archive
+    local name=${NAME:-${URL##*/}}
 
-    valid "$name" || die "Invalid repository name."
-    [[ ! -e "$BREP_DIR/$name" ]] ||
-        die "$name already exists."
+    name=${name%.git}
+    name=${name%.tar.gz}
+    name=${name%.tgz}
+    name=${name%.zip}
 
-    [[ "$url" =~ ^(https?://|git@|ssh://) ]] ||
-        die "Unsupported URL."
+    valid "$name" || die "bad name"
+    [[ -e "$BREP_DIR/$name" ]] && die "already exists"
 
-    prepare_workdir
+    tmp
 
-    log "fetching $name"
-
-    if [[ "$url" == *.git ||
-          "$url" == git@* ||
-          "$url" == ssh://* ]]; then
-
-        fetch_git "$url" "$WORKDIR/repo"
-
-    else
-        archive="$WORKDIR/archive"
-
-        fetch_url "$url" "$archive"
-
-        extract_archive "$archive" "$WORKDIR/source"
-    fi
+    case "$URL" in
+        *.git|git@*|ssh://*)
+            clone "$URL" "$WORKDIR/repo"
+            ;;
+        *)
+            fetch "$URL" "$WORKDIR/archive"
+            unpack "$WORKDIR/archive" "$WORKDIR/source"
+            ;;
+    esac
 
     mv "$WORKDIR/repo" "$BREP_DIR/$name"
-
-    log "added $name"
-}
-
-search_github() {
-    local package=$1
-    local encoded results
-
-    command -v wget >/dev/null ||
-        die "wget is required."
-
-    command -v python3 >/dev/null ||
-        die "python3 is required for repository discovery."
-
-    encoded=$(python3 -c \
-        'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' \
-        "$package")
-
-    log "searching GitHub..."
-
-    results=$(wget -qO- \
-        --header="Accept: application/vnd.github+json" \
-        --user-agent="BREP-package-manager" \
-        "https://api.github.com/search/repositories?q=${encoded}&sort=stars&per_page=5") ||
-        {
-            log "GitHub search unavailable."
-            return 0
-        }
-
-    python3 -c '
-import json,sys
-try:
-    data=json.load(sys.stdin)
-    for item in data.get("items", []):
-        print(item["full_name"] + "\t" +
-              item["clone_url"] + "\t" +
-              item.get("description", "").replace("\t", " "))
-except Exception:
-    pass
-' <<< "$results"
-}
-
-search_sourceforge() {
-    local package=$1
-    local url="https://sourceforge.net/projects/$package/"
-
-    command -v wget >/dev/null ||
-        die "wget is required."
-
-    log "checking SourceForge..."
-
-    if wget --spider -q \
-        --max-redirect=5 "$url"; then
-        return 0
-    fi
-
-    return 1
+    echo "added $name"
 }
 
 search() {
-    local package=$1
-    local choice
-    local sf_found=0
-    local -a github_results=()
+    local query="$1"
+    local results
+    local -a repos
+    local i=1 choice
 
-    valid "$package" ||
-        die "Invalid package name."
+    echo "searching for $query..."
 
-    echo
-    log "searching for $package"
-    echo
+    wget -qO- "$SF_URL/$query/" >/dev/null 2>&1 &&
+        echo "[s] SourceForge: $query"
 
-    if search_sourceforge "$package"; then
-        sf_found=1
-        echo "[SF] SourceForge project: $package"
-    else
-        echo "[SF] No matching SourceForge project found."
-    fi
+    results=$(wget -qO- \
+        --header="Accept: application/vnd.github+json" \
+        "$GITHUB_API?q=$query&sort=stars&per_page=5")
 
-    mapfile -t github_results < <(
-        search_github "$package"
+    mapfile -t repos < <(
+        echo "$results" |
+        grep -oE '"full_name": "[^"]+|"clone_url": "[^"]+' |
+        sed 's/.*": "//' |
+        paste -d '|' - - 
     )
 
-    echo
-    echo "GitHub repositories:"
+    for repo in "${repos[@]}"; do
+        echo "[$i] ${repo%%|*}"
+        ((i++))
+    done
 
-    if ((${#github_results[@]})); then
-        local i=1
-        local entry
+    ((QUIET)) && return
 
-        for entry in "${github_results[@]}"; do
-            printf " [%d] %s\n" "$i" "${entry%%$'\t'*}"
-            ((i+=1))
-        done
-    else
-        echo " No repositories found."
-    fi
-
-    echo
-
-    if ((!sf_found)) && ((${#github_results[@]} == 0)); then
-        log "No source packages found."
-        return 1
-    fi
-
-    echo "Available sources:"
-    ((sf_found)) && echo " [s] SourceForge"
-    ((${#github_results[@]})) && echo " [1-${#github_results[@]}] GitHub"
-    echo " [q] Cancel"
-
-    read -r -p "Select source: " choice
+    read -r -p "> " choice
 
     case "$choice" in
-        s|S)
-            ((sf_found)) ||
-                die "SourceForge package unavailable."
-
-            install_sourceforge "$package"
+        s)
+            install_sf "$query"
             ;;
-
-        q|Q)
-            log "cancelled"
+        q)
+            return
             ;;
-
         *)
-            if [[ "$choice" =~ ^[0-9]+$ ]] &&
-               ((choice >= 1 && choice <= ${#github_results[@]})); then
-
-                local selected="${github_results[$((choice-1))]}"
-                local git_url="${selected#*$'\t'}"
-                git_url="${git_url%%$'\t'*}"
-
-                install_remote "$git_url" "$package"
-            else
-                die "Invalid selection."
-            fi
+            [[ $choice =~ ^[0-9]+$ ]] || die "bad selection"
+            repo=${repos[$((choice-1))]}
+            install_remote "${repo#*|}" "$query"
             ;;
     esac
 }
 
-install_sourceforge() {
-    local package=$1
-    local url="https://sourceforge.net/projects/$package/files/latest/download"
-    local archive
+install_sf() {
+    local name=$1
 
-    echo
-    echo "SourceForge package: $package"
-    echo "Source: $url"
-    echo
-    read -r -p "Download and compile this source? [y/N] " answer
+    tmp
+    fetch "$SF_URL/$name/files/latest/download" "$WORKDIR/source.tar"
+    unpack "$WORKDIR/source.tar" "$WORKDIR/source"
 
-    [[ "$answer" =~ ^[Yy]$ ]] ||
-        {
-            log "cancelled"
-            return 0
-        }
-
-    [[ ! -e "$BREP_DIR/$package" ]] ||
-        die "Package already exists."
-
-    prepare_workdir
-
-    archive="$WORKDIR/archive"
-
-    log "downloading SourceForge source..."
-
-    fetch_url "$url" "$archive"
-
-    extract_archive "$archive" "$WORKDIR/source"
-
-    mv "$WORKDIR/repo" "$BREP_DIR/$package"
-
-    log "source downloaded"
-
-    install "$package"
+    mv "$WORKDIR/repo" "$BREP_DIR/$name"
+    install "$name"
 }
 
 install_remote() {
-    local url=$1
-    local package=$2
+    local url=$1 name=$2
 
-    valid "$package" || die "Invalid package name."
+    tmp
+    clone "$url" "$WORKDIR/repo"
 
-    echo
-    echo "Git source: $url"
-    echo
-
-    read -r -p "Clone and compile this source? [y/N] " answer
-
-    [[ "$answer" =~ ^[Yy]$ ]] ||
-        {
-            log "cancelled"
-            return 0
-        }
-
-    [[ ! -e "$BREP_DIR/$package" ]] ||
-        die "Package already exists."
-
-    prepare_workdir
-
-    fetch_git "$url" "$WORKDIR/repo"
-
-    mv "$WORKDIR/repo" "$BREP_DIR/$package"
-
-    log "source downloaded"
-
-    install "$package"
+    mv "$WORKDIR/repo" "$BREP_DIR/$name"
+    install "$name"
 }
 
 install() {
     local name=$1
-    local repo="$BREP_DIR/$1"
-    local src
-    local build="$WORKDIR/build"
-    local -a cmd
+    local src="$BREP_DIR/$name"
+    local build
 
-    valid "$name" || die "Invalid package name."
-    [[ -d "$repo" ]] || die "Repository not found."
+    tmp
+    cp -a "$src/." "$WORKDIR/src"
 
-    prepare_workdir
+    src="$WORKDIR/src"
+    build="$WORKDIR/build"
 
-    cp -a "$repo/." "$WORKDIR/"
+    echo "building $name"
 
-    if buildable "$WORKDIR"; then
-        src="$WORKDIR"
-    elif buildable "$WORKDIR/src"; then
-        src="$WORKDIR/src"
-    else
-        die "No supported build system found."
-    fi
+    if [[ -f $src/INSTALL ]]; then
+        (cd "$src" && sh INSTALL)
 
-    LOG="$WORKDIR/build.log"
-
-    log "building $name"
-    log "prefix: $PREFIX"
-    log "jobs: $JOBS"
-
-    if [[ -f "$src/INSTALL" ]]; then
-
+    elif [[ -f $src/configure ]]; then
         (
             cd "$src"
-            run sh ./INSTALL
+            ./configure --prefix="$PREFIX"
+            make -j"$JOBS"
+            make install
         )
 
-    elif [[ -f "$src/autogen.sh" &&
-            ! -f "$src/configure" ]]; then
-
+    elif [[ -f $src/autogen.sh ]]; then
         (
             cd "$src"
-            run sh ./autogen.sh
-            [[ -f configure ]] ||
-                die "Autotools bootstrap failed."
-            run ./configure --prefix="$PREFIX"
-            run make -j"$JOBS"
-            run make install
+            sh autogen.sh
+            ./configure --prefix="$PREFIX"
+            make -j"$JOBS"
+            make install
         )
 
-    elif [[ -f "$src/configure" ]]; then
-
-        (
-            cd "$src"
-            run ./configure --prefix="$PREFIX"
-            run make -j"$JOBS"
-            run make install
-        )
-
-    elif [[ -f "$src/CMakeLists.txt" ]]; then
-
-        command -v cmake >/dev/null ||
-            die "CMake is required."
-
-        run cmake -S "$src" -B "$build" \
+    elif [[ -f $src/CMakeLists.txt ]]; then
+        cmake -S "$src" -B "$build" \
             -DCMAKE_INSTALL_PREFIX="$PREFIX"
+        cmake --build "$build" -j "$JOBS"
+        cmake --install "$build"
 
-        run cmake --build "$build" --parallel "$JOBS"
-        run cmake --install "$build"
-
-    elif [[ -f "$src/meson.build" ]]; then
-
-        command -v meson >/dev/null ||
-            die "Meson is required."
-
-        run meson setup "$build" "$src" \
-            --prefix="$PREFIX"
-
-        run meson compile -C "$build" -j "$JOBS"
-        run meson install -C "$build"
+    elif [[ -f $src/meson.build ]]; then
+        meson setup "$build" "$src" --prefix="$PREFIX"
+        meson compile -C "$build" -j "$JOBS"
+        meson install -C "$build"
 
     else
-
         (
             cd "$src"
-
-            cmd=(make)
-
-            ((QUIET)) && cmd=(make -s)
-
-            run "${cmd[@]}" -j"$JOBS"
-            run "${cmd[@]}" PREFIX="$PREFIX" install
+            make -j"$JOBS"
+            make PREFIX="$PREFIX" install
         )
-
     fi
 
-    log "$name successfully installed"
+    echo "installed $name"
 }
 
 update() {
-    local repo="$BREP_DIR/$1"
-
-    valid "$1" || die "Invalid package name."
-    [[ -d "$repo" ]] || die "Repository not found."
-    [[ -d "$repo/.git" ]] ||
-        die "This package is not a Git repository."
-
-    command -v git >/dev/null ||
-        die "Git is required."
-
-    log "updating $1"
-
-    git -C "$repo" pull --ff-only ||
-        die "Update failed."
-
-    log "$1 updated"
+    git -C "$BREP_DIR/$1" pull --ff-only
 }
 
 remove() {
-    local repo="$BREP_DIR/$1"
+    local src="$BREP_DIR/$1"
 
-    valid "$1" || die "Invalid package name."
-    [[ -d "$repo" ]] || die "Repository not found."
-
-    log "uninstalling $1"
-
-    if [[ -f "$repo/Makefile" ||
-          -f "$repo/makefile" ]]; then
-
-        (
-            cd "$repo"
-            make uninstall
-        ) || die "Uninstall failed; source preserved."
-
-    else
-        log "no automatic uninstall target found"
+    if [[ -f $src/Makefile ]]; then
+        (cd "$src" && make uninstall)
     fi
 
-    rm -rf -- "$repo"
-
-    log "removed $1"
+    rm -rf "$src"
+    echo "removed $1"
 }
 
 list() {
-    echo "Installed source repositories:"
-    echo
-
-    local found=0
-    local repo
-
-    for repo in "$BREP_DIR"/*; do
-        [[ -d "$repo" ]] || continue
-
-        echo " - ${repo##*/}"
-        found=1
-    done
-
-    ((found)) || echo "No repositories found."
+    ls -1 "$BREP_DIR"
 }
-
-ACTION=
-URL=
-NAME=
-MKDIR=0
 
 while (($#)); do
     case "$1" in
-
         --add)
             ACTION=add
-            URL=${2:?Missing URL}
+            URL=$2
             shift 2
             ;;
-
         --name)
-            NAME=${2:?Missing name}
+            NAME=$2
             shift 2
             ;;
-
-        --remove)
-            ACTION=remove
-            NAME=${2:?Missing name}
-            shift 2
-            ;;
-
-        --search|-s)
+        -s|--search)
             ACTION=search
-            NAME=${2:?Missing package name}
+            NAME=$2
             shift 2
             ;;
-
         -si)
             ACTION=search
-            NAME=${2:?Missing package name}
+            QUIET=0
+            NAME=$2
             shift 2
             ;;
-
         -i)
             ACTION=install
-            NAME=${2:?Missing package name}
+            NAME=$2
             shift 2
             ;;
-
         -iq)
             ACTION=install
             QUIET=1
-            NAME=${2:?Missing package name}
+            NAME=$2
             shift 2
             ;;
-
         --update)
             ACTION=update
-            NAME=${2:?Missing package name}
+            NAME=$2
             shift 2
             ;;
-
+        --remove)
+            ACTION=remove
+            NAME=$2
+            shift 2
+            ;;
         --list)
             ACTION=list
             shift
             ;;
-
         --prefix)
-            PREFIX=${2:?Missing prefix}
+            PREFIX=$2
             shift 2
             ;;
-
         --jobs)
-            JOBS=${2:?Missing job count}
-            [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] ||
-                die "Invalid job count."
+            JOBS=$2
             shift 2
             ;;
-
         --mkdir)
-            MKDIR=1
+            mkdir -p "$BREP_DIR"
             shift
             ;;
-
         -h|--help)
             usage
-            exit 0
+            exit
             ;;
-
         *)
-            die "Unknown argument: $1"
+            die "unknown argument: $1"
             ;;
     esac
 done
 
-[[ -n "$ACTION" ]] ||
-    {
-        usage
-        exit 1
-    }
-
-if [[ ! -d "$BREP_DIR" ]]; then
-    ((MKDIR)) ||
-        die "$BREP_DIR doesn't exist. Use --mkdir."
-
-    mkdir -p "$BREP_DIR"
-fi
-
 case "$ACTION" in
-    add)     add "$URL" "$NAME" ;;
-    remove)  remove "$NAME" ;;
-    install) install "$NAME" ;;
+    add)     add ;;
     search)  search "$NAME" ;;
+    install) install "$NAME" ;;
     update)  update "$NAME" ;;
+    remove)  remove "$NAME" ;;
     list)    list ;;
+    *)       usage ;;
 esac
